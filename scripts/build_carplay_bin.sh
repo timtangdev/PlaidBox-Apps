@@ -562,6 +562,52 @@ replace_once(
     "pipe.rs clear-halt recovery",
 )
 
+# 2e2. ZLP for bulk OUT writes whose length is an exact multiple of wMaxPacketSize:
+#      Linux usbfs/nusb submits bulk OUT URBs without URB_ZERO_PACKET, so the iPhone's USB
+#      mux never sees a short packet ending the transfer. Lockdown Pair is exactly
+#      16 (mux hdr) + 20 (TCP hdr) + 4572 (4-byte length + 4568-byte XML) = 4608 = 9 * 512.
+replace_once(
+    "crates/cars-usb/src/iphone/pipe.rs",
+    """            Err(other) => Err(UsbError::DeviceUnavailable(format!(
+                "USBMUX write of {} bytes failed: {other}",
+                data.len()
+            ))),
+        }
+    }
+
+    fn read(&self, timeout_millis: u64) -> Result<Option<Vec<u8>>, UsbError> {""",
+    """            Err(other) => Err(UsbError::DeviceUnavailable(format!(
+                "USBMUX write of {} bytes failed: {other}",
+                data.len()
+            ))),
+        }?;
+        let packet_size = usize::from(self.out_endpoint.max_packet_size.max(1));
+        if data.len() % packet_size == 0 {
+            // Terminate with an explicit zero-length packet so the device USB core completes
+            // the bulk OUT transfer (usbfs/nusb never sets URB_ZERO_PACKET).
+            tracing::info!(
+                target: TAG,
+                "usbmux bulk-out ZLP after {} bytes (max_packet={})",
+                data.len(),
+                packet_size
+            );
+            self.interface
+                .bulk_out(self.out_endpoint.address, &[], timeout_millis)
+                .map_err(|error| match error {
+                    UsbError::TimedOut(_) => error,
+                    other => UsbError::DeviceUnavailable(format!(
+                        "USBMUX zero-length packet after {} bytes failed: {other}",
+                        data.len()
+                    )),
+                })?;
+        }
+        Ok(())
+    }
+
+    fn read(&self, timeout_millis: u64) -> Result<Option<Vec<u8>>, UsbError> {""",
+    "pipe.rs bulk-out ZLP for max-packet-multiple transfers",
+)
+
 replace_once(
     "crates/cars-usb/src/iphone/pipe.rs",
     """    #[test]
@@ -5191,7 +5237,8 @@ do_build() {
     apply_patches "$WORK_DIR/cars"
     cd "$WORK_DIR/cars"
 
-    # Diagnostic: log destination port + payload preview for every USBMUX TCP data frame.
+    # Diagnostic: log destination port + payload preview for every USBMUX TCP data frame,
+    # and decode protocol-1 AppleUSBDeviceMux diagnostic text frames.
     python3 - "$WORK_DIR/cars/crates/cars-usb/src/mux/host.rs" <<'HOSTPATCH'
 import sys
 from pathlib import Path
@@ -5201,7 +5248,7 @@ old = "        let destination_port = read_u16(frame, 2);\n        if length == 
 new = """        let destination_port = read_u16(frame, 2);
         if length > tcp_header_bytes {
             let payload = &frame[tcp_header_bytes..length];
-            let preview_len = payload.len().min(64);
+            let preview_len = payload.len().min(1024);
             let preview: String = payload[..preview_len]
                 .iter()
                 .map(|b| if *b >= 0x20 && *b < 0x7f { *b as char } else { '.' })
@@ -5214,7 +5261,26 @@ new = """        let destination_port = read_u16(frame, 2);
         }
         if length == tcp_header_bytes"""
 assert txt.count(old) == 1, txt.count(old)
-hp.write_text(txt.replace(old, new))
+txt = txt.replace(old, new)
+old2 = """                if frame.protocol == PROTOCOL_TCP {
+                    self.dispatch_tcp(&frame.payload)?;
+                }"""
+new2 = """                if frame.protocol == PROTOCOL_TCP {
+                    self.dispatch_tcp(&frame.payload)?;
+                } else if frame.protocol == 1 && frame.payload.len() > 1 {
+                    let end = frame.payload.len().min(1025);
+                    let text: String = frame.payload[1..end]
+                        .iter()
+                        .map(|b| if *b >= 0x20 && *b < 0x7f { *b as char } else { '.' })
+                        .collect();
+                    self.log_info(format!(
+                        "usbmux DIAG RX len={} text={text:?}",
+                        frame.payload.len() - 1
+                    ));
+                }"""
+assert txt.count(old2) == 1, txt.count(old2)
+txt = txt.replace(old2, new2)
+hp.write_text(txt)
 HOSTPATCH
 
     # 3. Copy carplay-d crate into workspace and wire into root Cargo.toml

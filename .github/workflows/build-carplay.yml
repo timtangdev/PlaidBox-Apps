@@ -1,0 +1,24 @@
+name: build-carplay
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install musl + rust target
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends musl-tools
+          rustup update stable --no-self-update || true
+          rustup target add x86_64-unknown-linux-musl
+      - name: Build carplay-d
+        run: |
+          CARGO_PROFILE_RELEASE_LTO=thin CARGO_BUILD_JOBS=2 bash scripts/build_carplay_bin.sh /tmp/carplay-d
+          /tmp/carplay-d --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: carplay-d
+          path: /tmp/carplay-d

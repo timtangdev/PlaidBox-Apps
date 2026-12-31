@@ -5191,6 +5191,32 @@ do_build() {
     apply_patches "$WORK_DIR/cars"
     cd "$WORK_DIR/cars"
 
+    # Diagnostic: log destination port + payload preview for every USBMUX TCP data frame.
+    python3 - "$WORK_DIR/cars/crates/cars-usb/src/mux/host.rs" <<'HOSTPATCH'
+import sys
+from pathlib import Path
+hp = Path(sys.argv[1])
+txt = hp.read_text()
+old = "        let destination_port = read_u16(frame, 2);\n        if length == tcp_header_bytes"
+new = """        let destination_port = read_u16(frame, 2);
+        if length > tcp_header_bytes {
+            let payload = &frame[tcp_header_bytes..length];
+            let preview_len = payload.len().min(64);
+            let preview: String = payload[..preview_len]
+                .iter()
+                .map(|b| if *b >= 0x20 && *b < 0x7f { *b as char } else { '.' })
+                .collect();
+            self.log_info(format!(
+                "usbmux TCP RX DATA dest={destination_port} bytes={} flags={} preview={preview:?}",
+                payload.len(),
+                frame[13]
+            ));
+        }
+        if length == tcp_header_bytes"""
+assert txt.count(old) == 1, txt.count(old)
+hp.write_text(txt.replace(old, new))
+HOSTPATCH
+
     # 3. Copy carplay-d crate into workspace and wire into root Cargo.toml
     rm -rf carplay-d
     cp -R "$SRC_DAEMON" carplay-d
